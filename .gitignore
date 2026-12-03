@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# Virtual environments
+.env/
+.venv/
+venv/
+
+# Data, checkpoints and run outputs
+*.npz
+*.npy
+*.pt
+*.pth
+*.vtk
+runs/
+diffusion-runs/
+
+# SLURM logs
+*.out
+slurm-*.out
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
