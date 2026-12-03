@@ -15,7 +15,7 @@ source /home/zachlau/scratch/testing/.env/bin/activate
 
 REPO_DIR=${SLURM_SUBMIT_DIR:-$(pwd)}
 # mykron provides lib.read_config; harmless if it is already pip-installed in the venv
-MYKRON_DIR=${MYKRON_DIR:-/home/zachlau/projects/europa/mykron}
+MYKRON_DIR=${MYKRON_DIR:-/home/zachlau/scratch/testing/mykron}
 export PYTHONPATH=${MYKRON_DIR}:${REPO_DIR}/mykron:${PYTHONPATH:-}
 
 python "${REPO_DIR}/data_prep/extract_slices.py" \
