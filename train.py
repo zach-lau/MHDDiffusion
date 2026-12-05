@@ -36,7 +36,11 @@ def parse_args():
     ap.add_argument("--dropout", type=float, default=0.1)
     # optimisation
     ap.add_argument("--steps", type=int, default=100_000)
-    ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--batch", type=int, default=32, help="Effective batch size per optimiser step")
+    ap.add_argument("--accum", type=int, default=1,
+                    help="Gradient accumulation: split each batch into this many micro-batches")
+    ap.add_argument("--checkpoint", action="store_true",
+                    help="Activation checkpointing in each ResBlock (less memory, ~30%% more compute)")
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--warmup", type=int, default=1000, help="Linear LR warm-up steps")
     ap.add_argument("--grad-clip", type=float, default=1.0)
@@ -122,8 +126,11 @@ def main():
               f"val std after scaling {val[:, c].std().item():.3f}", flush=True)
 
     # ---- model
+    if args.batch % args.accum:
+        raise ValueError("--batch must be divisible by --accum")
     cfg = {k: getattr(args, k) for k in ("base_ch", "channel_mult", "dropout")}
     model = build_model(cfg, train.shape[1]).to(device)
+    model.net.checkpoint = args.checkpoint  # training-time only; not part of the saved cfg
     ema = copy.deepcopy(model).eval().requires_grad_(False)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr, betas=(0.9, 0.999), eps=1e-8)
     loss_fn = EDMLoss(sigma_data=1.0)
@@ -157,10 +164,13 @@ def main():
         y = train[idx]
         for g in opt.param_groups:
             g["lr"] = args.lr * min(1.0, (step + 1) / max(args.warmup, 1))
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=args.bf16):
-            loss = loss_fn(model, y).mean()
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        loss = 0.0
+        for y_mb in y.chunk(args.accum):
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=args.bf16):
+                l_mb = loss_fn(model, y_mb).mean() / args.accum
+            l_mb.backward()
+            loss += l_mb.detach()
         if args.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         opt.step()
@@ -183,6 +193,8 @@ def main():
             dt = time.time() - t0
             msg = {"step": step, "loss": running / args.log_every, "lr": opt.param_groups[0]["lr"],
                    "it_per_s": args.log_every / dt}
+            if device.type == "cuda":
+                msg["max_mem_gb"] = torch.cuda.max_memory_allocated() / 1e9
             print(json.dumps(msg), flush=True)
             log_f.write(json.dumps(msg) + "\n"); log_f.flush()
             running, t0 = 0.0, time.time()

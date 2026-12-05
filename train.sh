@@ -28,5 +28,6 @@ python "${REPO_DIR}/train.py" \
     --data-dir /home/zachlau/projects/europa/diffusion \
     --train prior-343.npz --val prior-test.npz \
     --out-dir "${OUT_DIR}" \
-    --steps 100000 --batch 16 --lr 2e-4 \
-    --base-ch 64 --channel-mult 1 2 4 4 
+    --steps 100000 --batch 16 --accum 4 --lr 2e-4 \
+    --base-ch 64 --channel-mult 1 2 4 4 --bf16
+# Still out of memory? add --checkpoint (about 3x less activation memory, ~30% slower)

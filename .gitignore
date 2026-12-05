@@ -17,6 +17,7 @@ venv/
 *.vtk
 runs/
 diffusion-runs/
+results/
 
 # SLURM logs
 *.out

@@ -77,3 +77,44 @@ def edm_sampler(net, latents, num_steps=18, sigma_min=0.002, sigma_max=80.0, rho
             d_prime = (x_next - net(x_next.float(), t_next.expand(x_next.shape[0])).double()) / t_next
             x_next = x_hat + (t_next - t_hat) * (0.5 * d_cur + 0.5 * d_prime)
     return x_next.float()
+
+
+@torch.no_grad()
+def edm_repaint_sampler(net, latents, known, mask, num_steps=18, U=10,
+                        sigma_min=0.002, sigma_max=80.0, rho=7.0):
+    """RePaint (Lugmayr et al. 2022) on top of the deterministic EDM Heun sampler.
+
+    known : (B, C, H, W) observed values (normalised units); only used where mask == 1
+    mask  : (B, C, H, W) 1 = observed, 0 = to be generated (per channel and pixel)
+    U     : resampling iterations per step. After each step sigma_cur -> sigma_next the
+            observed entries are replaced by known + sigma_next * eps; for u < U - 1 the
+            result is re-noised back to sigma_cur and the step is repeated.
+    """
+    t_steps = edm_sigma_steps(num_steps, sigma_min, sigma_max, rho, latents.device)
+    known = known.to(torch.float64)
+    mask = mask.to(torch.float64)
+    B = latents.shape[0]
+
+    def denoise(x, t):
+        return net(x.float(), t.expand(B)).double()
+
+    def heun_step(x, t_cur, t_next, last):
+        d_cur = (x - denoise(x, t_cur)) / t_cur
+        x_next = x + (t_next - t_cur) * d_cur
+        if not last:
+            d_prime = (x_next - denoise(x_next, t_next)) / t_next
+            x_next = x + (t_next - t_cur) * (0.5 * d_cur + 0.5 * d_prime)
+        return x_next
+
+    def paste_known(x, t):
+        return mask * (known + t * torch.randn_like(x)) + (1 - mask) * x
+
+    x = paste_known(latents.to(torch.float64) * t_steps[0], t_steps[0])
+    for i, (t_cur, t_next) in enumerate(zip(t_steps[:-1], t_steps[1:])):
+        last = i == num_steps - 1
+        for u in range(U):
+            x_next = paste_known(heun_step(x, t_cur, t_next, last), t_next)
+            if u < U - 1:  # jump back up to sigma_cur and redo the step
+                x = x_next + (t_cur ** 2 - t_next ** 2).sqrt() * torch.randn_like(x_next)
+        x = x_next
+    return x.float()

@@ -9,6 +9,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 def layer_norm(ch):
@@ -59,6 +60,7 @@ class UNet(nn.Module):
         super().__init__()
         chs = [base_ch * m for m in channel_mult]
         self.n_levels = len(chs)
+        self.checkpoint = False  # activation checkpointing per ResBlock (set by train.py)
 
         self.noise_emb = nn.Sequential(
             FourierEmbedding(emb_dim),
@@ -88,17 +90,22 @@ class UNet(nn.Module):
         nn.init.zeros_(self.out_conv.weight)
         nn.init.zeros_(self.out_conv.bias)
 
+    def _block(self, blk, h, emb):
+        if self.checkpoint and self.training and torch.is_grad_enabled():
+            return checkpoint(blk, h, emb, use_reentrant=False)
+        return blk(h, emb)
+
     def forward(self, x, c_noise):
         emb = self.noise_emb(c_noise)
         h = self.in_conv(x)
         skips = []
         for i, blk in enumerate(self.enc):
-            h = blk(h, emb)
+            h = self._block(blk, h, emb)
             skips.append(h)
             if i < self.n_levels - 1:
                 h = self.down[i](h)
         for i in reversed(range(self.n_levels)):
             if i < self.n_levels - 1:
                 h = self.up[i](F.interpolate(h, scale_factor=2, mode="nearest"))
-            h = self.dec[i](torch.cat([h, skips[i]], dim=1), emb)
+            h = self._block(self.dec[i], torch.cat([h, skips[i]], dim=1), emb)
         return self.out_conv(F.silu(self.out_norm(h)))
