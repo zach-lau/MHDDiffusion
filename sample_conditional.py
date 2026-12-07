@@ -5,8 +5,10 @@ Two experiments on the test set:
   1. Trajectories: take masks from <test>-masked.npz (first mask of the first
      --n-traj distinct test images), observe all 7 channels on the 3-pixel line,
      and generate the rest of the plane.
-  2. Missing channels: for one test image, observe every channel except one
-     (default: rho, vx2 = v_y, Bx3 = B_z, one experiment each) and generate it.
+  2. Missing channels: for one test image, hide a channel or a group of channels and
+     generate it from the rest. Each --missing entry is one experiment: a channel name,
+     a comma-separated group (e.g. vx1,vx2,vx3), or the shorthands "v" (all velocity)
+     and "B" (all magnetic field). Default: rho, vx2 (= v_y), Bx3 (= B_z).
 
 Each case gets --n-samples samples. Writes an .npz with samples/truth/masks (physical
 units) and PNG figures, and prints RMSE on the hidden entries.
@@ -31,7 +33,8 @@ def parse_args():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--n-traj", type=int, default=3)
     ap.add_argument("--missing", nargs="+", default=["rho", "vx2", "Bx3"],
-                    help="Channels to infill (one experiment each)")
+                    help="Infill experiments: channel, comma-separated group, or 'v' / 'B'")
+    ap.add_argument("--skip-trajectory", action="store_true", help="Only run the infill experiments")
     ap.add_argument("--infill-index", type=int, default=0, help="Test image used for infilling")
     ap.add_argument("--n-samples", type=int, default=3)
     ap.add_argument("--steps", type=int, default=18)
@@ -86,24 +89,26 @@ def plot_trajectory(path, truth, mask2d, samples, x1, x2, channels, title):
     plt.close(fig)
 
 
-def plot_infill(path, truth, samples, missing_idx, x1, x2, channels, title):
+def plot_infill(path, truth, samples, rows, x1, x2, channels, title):
+    """rows: list of (experiment k, channel c, experiment label), one figure row each."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    K, n = samples.shape[:2]
+    n = samples.shape[1]
+    R = len(rows)
     ext = [x1[0], x1[-1], x2[0], x2[-1]]
-    fig, axes = plt.subplots(K, n + 2, figsize=(2.6 * (n + 2), 2.5 * K), squeeze=False)
-    for k, c in enumerate(missing_idx):
+    fig, axes = plt.subplots(R, n + 2, figsize=(2.6 * (n + 2), 2.5 * R), squeeze=False)
+    for r, (k, c, label) in enumerate(rows):
         t = truth[c]
         vmin, vmax = np.percentile(t, [1, 99])
         kw = dict(origin="lower", extent=ext, vmin=vmin, vmax=vmax)
-        axes[k, 0].imshow(t.T, **kw)
+        axes[r, 0].imshow(t.T, **kw)
         for j in range(n):
-            axes[k, j + 1].imshow(samples[k, j, c].T, **kw)
+            axes[r, j + 1].imshow(samples[k, j, c].T, **kw)
         err = np.abs(samples[k, :, c].mean(0) - t)
-        im = axes[k, n + 1].imshow(err.T, origin="lower", extent=ext, cmap="magma")
-        fig.colorbar(im, ax=axes[k, n + 1], fraction=0.046)
-        axes[k, 0].set_ylabel(f"missing {channels[c]}")
+        im = axes[r, n + 1].imshow(err.T, origin="lower", extent=ext, cmap="magma")
+        fig.colorbar(im, ax=axes[r, n + 1], fraction=0.046)
+        axes[r, 0].set_ylabel(f"{channels[c]}\n(missing {label})")
     for j, t in enumerate(["truth"] + [f"sample {k}" for k in range(n)] + ["|sample mean - truth|"]):
         axes[0, j].set_title(t)
     for ax in axes.flat:
@@ -126,16 +131,40 @@ def main():
     model.load_state_dict(ck["ema"])
     model.eval()
     scaler = ChannelScaler.from_state_dict(ck["scaler"])
-    channels = list(ck["channels"])
+    channels = [str(c) for c in ck["channels"]]
     x1, x2 = np.asarray(ck["x1"]), np.asarray(ck["x2"])
     print(f"checkpoint step {ck['step']}, RePaint with {args.steps} steps x U={args.U}", flush=True)
 
     test_np, _ = load_fields(os.path.join(args.data_dir, f"{args.test}.npz"))
     test = scaler.normalize(torch.from_numpy(test_np))  # (N, C, H, W) normalised
-    C = test.shape[1]
     results, out = {}, {}
 
-    # ---- 1. trajectories
+    if not args.skip_trajectory:
+        run_trajectories(model, scaler, test, test_np, channels, x1, x2, args, device, results, out)
+    run_infill(model, scaler, test, test_np, channels, x1, x2, args, device, results, out)
+
+    np.savez(os.path.join(args.out_dir, "conditional_samples.npz"), channels=np.array(channels),
+             x1=x1, x2=x2, step=ck["step"], U=args.U, steps=args.steps, **out)
+    with open(os.path.join(args.out_dir, "rmse.json"), "w") as f:
+        json.dump(results, f, indent=2)
+    print("RMSE on hidden entries (normalised units; 1.0 = one training std):")
+    print(json.dumps(results, indent=2))
+    print(f"wrote results to {args.out_dir}")
+
+
+ALIASES = {"v": "vx1,vx2,vx3", "B": "Bx1,Bx2,Bx3"}
+
+
+def parse_missing(spec, channels):
+    names = ALIASES.get(spec, spec).split(",")
+    for nm in names:
+        if nm not in channels:
+            raise ValueError(f"unknown channel {nm!r} in --missing {spec!r}; channels are {channels}")
+    return spec, [channels.index(nm) for nm in names]
+
+
+def run_trajectories(model, scaler, test, test_np, channels, x1, x2, args, device, results, out):
+    C = test.shape[1]
     md = np.load(os.path.join(args.data_dir, f"{args.test}-masked.npz"))
     src = md["source_index"]
     _, first = np.unique(src, return_index=True)
@@ -156,30 +185,29 @@ def main():
     out.update(traj_samples=samp_phys, traj_truth=truth_phys, traj_masks=masks2d.numpy().astype(bool),
                traj_mask_index=mask_idx, traj_source_index=src_idx)
 
-    # ---- 2. missing channels
-    miss_idx = [channels.index(m) for m in args.missing]
-    K = len(miss_idx)
+
+def run_infill(model, scaler, test, test_np, channels, x1, x2, args, device, results, out):
+    experiments = [parse_missing(s, channels) for s in args.missing]
+    K = len(experiments)
     truth = test[args.infill_index: args.infill_index + 1].expand(K, -1, -1, -1).contiguous()
     mask = torch.ones_like(truth)
-    for k, c in enumerate(miss_idx):
-        mask[k, c] = 0
+    for k, (_, idx) in enumerate(experiments):
+        mask[k, idx] = 0
     samp = run(model, truth * mask, mask, args, device)
-    rm = hidden_rmse(samp, truth, mask)
-    results["infill_rmse_normalised"] = {channels[c]: rm[c].item() for c in miss_idx}
+
+    results["infill_rmse_normalised"] = {}
+    rows = []
+    for k, (label, idx) in enumerate(experiments):
+        rm = hidden_rmse(samp[k:k + 1], truth[k:k + 1], mask[k:k + 1])
+        results["infill_rmse_normalised"][label] = {channels[c]: rm[c].item() for c in idx}
+        rows += [(k, c, label) for c in idx]
 
     samp_phys = scaler.denormalize(samp.flatten(0, 1)).reshape(samp.shape).numpy()
     plot_infill(os.path.join(args.out_dir, "infill.png"), test_np[args.infill_index], samp_phys,
-                miss_idx, x1, x2, channels, f"test image {args.infill_index}, U={args.U}, {args.steps} steps")
+                rows, x1, x2, channels, f"test image {args.infill_index}, U={args.U}, {args.steps} steps")
     out.update(infill_samples=samp_phys, infill_truth=test_np[args.infill_index],
-               infill_missing=np.array(args.missing), infill_index=args.infill_index)
-
-    np.savez(os.path.join(args.out_dir, "conditional_samples.npz"), channels=np.array(channels),
-             x1=x1, x2=x2, step=ck["step"], U=args.U, steps=args.steps, **out)
-    with open(os.path.join(args.out_dir, "rmse.json"), "w") as f:
-        json.dump(results, f, indent=2)
-    print("RMSE on hidden entries (normalised units; 1.0 = one training std):")
-    print(json.dumps(results, indent=2))
-    print(f"wrote results to {args.out_dir}")
+               infill_missing=np.array(args.missing), infill_masks=mask.numpy().astype(bool),
+               infill_index=args.infill_index)
 
 
 if __name__ == "__main__":
